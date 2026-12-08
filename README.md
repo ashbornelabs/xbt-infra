@@ -114,6 +114,8 @@ It also reports whether each implementation's invoices carry `option_blake2b`.
 
 These two nodes are the reference that other implementations are tested against. Run the check whenever one of their versions changes.
 
+The Eclair suite is a separate manual check. It exercises Eclair↔CLN and Eclair↔LND, including BOLT 12 offers and cooperative close. See [Manual Eclair interoperability testing](docs/eclair-interop.md) for setup, invocation and result recording. It is not part of CI.
+
 ### Eclair peer-init preflight
 
 Build the XBT Eclair image from the separate Eclair checkout. The first build downloads and compiles dependencies and may take a while:
@@ -152,6 +154,8 @@ docker compose exec -T eclair eclair-cli -p eclair-local-test peers
 ```
 
 If you set another `ECLAIR_API_PASSWORD` in `.env.local`, replace the password in the `eclair-cli` commands. Inspect the peer output and logs to confirm peer initialization. This preflight confirms connectivity only; it does not test channels, BOLT 11 or BOLT 12 payments, or cooperative close.
+
+For the full manual channel, payment, offer and cooperative-close checks, continue with [Manual Eclair interoperability testing](docs/eclair-interop.md).
 
 To stop the environment and delete its regtest data, including the Eclair volume:
 

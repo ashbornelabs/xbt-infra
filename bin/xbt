@@ -23,6 +23,7 @@ Commands:
   cli <args...>          Run bitcoin-cli on the Knots node.
   cln <args...>          Run lightning-cli on the Core Lightning node.
   lnd <args...>          Run lncli on the LND node.
+  eclair <args...>       Run eclair-cli against the Eclair JSON API.
   mine <blocks> [addr]   Mine blocks, to the miner wallet unless an address is given.
   fund <addr> <amount>   Send an amount in BTC from the miner wallet and confirm it.
   logs [service...]      Show the logs of the containers.
@@ -44,6 +45,7 @@ load_env() {
   if [[ -f "$ROOT/.env.local" ]]; then
     . "$ROOT/.env.local"
   fi
+  : "${ECLAIR_API_PASSWORD:=eclair-local-test}"
   set +a
 }
 
@@ -66,6 +68,10 @@ cln_cli() {
 
 lnd_cli() {
   compose exec -T lnd lncli --network=regtest "$@"
+}
+
+eclair_cli() {
+  compose exec -T eclair eclair-cli -p "$ECLAIR_API_PASSWORD" "$@"
 }
 
 require_count() {
@@ -176,6 +182,7 @@ main() {
     cli) knots_cli "$@" ;;
     cln) cln_cli "$@" ;;
     lnd) lnd_cli "$@" ;;
+    eclair) eclair_cli "$@" ;;
     mine)
       (($# >= 1 && $# <= 2)) || die "usage: bin/xbt mine <blocks> [address]"
       mine "$@"
