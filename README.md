@@ -10,12 +10,13 @@ It runs an XBT regtest network with a Knots node, an Electrum server and Lightni
 |---|---|---|
 | `knots` | [Bitcoin Knots](https://github.com/bitcoinknots/bitcoin) 29.4.3 | The XBT node, in regtest. BLAKE2b and the RDTS (BIP 110) rules activate at height 150. |
 | `fulcrum` | [Fulcrum](https://github.com/privkeyio/Fulcrum) 2.1.4 with BLAKE2b | Electrum server for wallets and Lightning clients. |
-| `cln` | [Core Lightning fork](https://github.com/privkeyio/lightning) 26.06.9-blake2b.10 | Lightning node, with `--interop`. |
-| `lnd` | [Lightning Fork](https://github.com/paulscode/lightning-fork) 0.21.6-beta-blake2b.23 | Lightning node, with `--interop`. |
+| `cln` | [Core Lightning fork](https://github.com/privkeyio/lightning) 26.06.10-blake2b.1 | Lightning node, with `--interop` or `--eclair`. |
+| `lnd` | [Lightning Fork](https://github.com/paulscode/lightning-fork) 0.21.8-beta-blake2b.24.1 | Lightning node, with `--interop` or `--eclair`. |
+| `eclair` | [XBT Eclair](https://github.com/ashbornelabs/eclair-xbt), built locally | Optional Lightning node, with `--eclair`; uses the shared Knots chain and its own Knots wallet. |
 
 The chain starts with 200 blocks: 80-byte headers up to height 149, and 164-byte version 2 headers from height 150. Clients therefore see both formats, as they do when they sync mainnet.
 
-The Knots image is built from the official release binaries, checked against their sha256. The other images are pulled from their publishers, pinned by digest.
+The Knots image is built from the official release binaries, checked against their sha256. Fulcrum, CLN, and LND images are pinned by digest. Eclair is built from a local XBT Eclair checkout because a standard ACINQ image may not include the XBT changes.
 
 ## Requirements
 
@@ -48,7 +49,7 @@ bin/xbt down
 
 | Command | What it does |
 |---|---|
-| `bin/xbt up [--interop]` | Builds and starts the environment, then mines the initial blocks. `--interop` also starts the Lightning nodes. Running it again keeps the existing chain. |
+| `bin/xbt up [--interop] [--eclair]` | Builds and starts the environment, then mines the initial blocks. `--interop` starts CLN and LND. `--eclair` starts CLN, LND, and Eclair. Running it again keeps the existing chain. |
 | `bin/xbt down` | Stops the environment and deletes its data. |
 | `bin/xbt status` | Shows the containers, the height and the state of the BLAKE2b and RDTS deployments. |
 | `bin/xbt cli <args>` | Runs `bitcoin-cli` on the Knots node, for example `bin/xbt cli getblockchaininfo`. |
@@ -70,6 +71,8 @@ Every port is published on `127.0.0.1` only. The values match the regtest setup 
 | Fulcrum | 51001 / 51002 | Electrum over TCP / TLS, with a self-signed certificate |
 | Core Lightning | 19735 | P2P |
 | LND | 19736 | P2P |
+| Eclair | 19737 | P2P |
+| Eclair | 18081 | JSON API |
 
 The RPC credentials are only safe because the node runs regtest and listens on `127.0.0.1`. Never use them on another network.
 
@@ -83,6 +86,15 @@ XBT_INITIAL_BLOCKS=600
 ```
 
 Run `bin/xbt down` before changing the chain parameters: they only apply to a new chain.
+
+For the local Eclair runner, the default image is `eclair-xbt:local` and the API password is `eclair-local-test`. Override either in `.env.local` if needed:
+
+```dotenv
+ECLAIR_IMAGE=eclair-xbt:local
+ECLAIR_API_PASSWORD=eclair-local-test
+```
+
+The API port is published on localhost only. The password and startup settings are for this disposable regtest environment; do not reuse them on a public network.
 
 ## Lightning interoperability
 
@@ -101,6 +113,51 @@ It funds both nodes, connects them, opens a channel from Core Lightning to LND, 
 It also reports whether each implementation's invoices carry `option_blake2b`.
 
 These two nodes are the reference that other implementations are tested against. Run the check whenever one of their versions changes.
+
+### Eclair peer-init preflight
+
+Build the XBT Eclair image from the separate Eclair checkout. The first build downloads and compiles dependencies and may take a while:
+
+```bash
+cd ~/code/eclair
+git rev-parse HEAD
+git status --short
+docker build -t eclair-xbt:local .
+docker image inspect eclair-xbt:local --format '{{.Id}}'
+```
+
+Record the source commit, whether the checkout has local changes, and the image ID with the test results. The Docker image reports `commit=notag`, so the image ID alone does not identify the Eclair source revision. If the checkout is modified, preserve enough information to identify those changes.
+
+From the xbt-infra checkout, start the shared chain and all three Lightning nodes:
+
+```bash
+bin/xbt up --eclair
+bin/xbt status
+bin/xbt logs eclair
+```
+
+`bin/xbt up --eclair` creates or loads the separate Knots wallet named `eclair`. Eclair has its own Docker data volume; it shares only the Knots chain with CLN and LND. The Eclair profile enables the unsafe-startup override required by this local development build and is intended only for regtest.
+
+Connect Eclair to each peer using the node IDs returned by CLN and LND:
+
+```bash
+CLN_ID="$(bin/xbt cln getinfo | jq -r .id)"
+LND_ID="$(bin/xbt lnd getinfo | jq -r .identity_pubkey)"
+
+docker compose exec -T eclair eclair-cli -p eclair-local-test getinfo
+docker compose exec -T eclair eclair-cli -p eclair-local-test connect --uri="${CLN_ID}@cln:9735"
+docker compose exec -T eclair eclair-cli -p eclair-local-test peers
+docker compose exec -T eclair eclair-cli -p eclair-local-test connect --uri="${LND_ID}@lnd:9735"
+docker compose exec -T eclair eclair-cli -p eclair-local-test peers
+```
+
+If you set another `ECLAIR_API_PASSWORD` in `.env.local`, replace the password in the `eclair-cli` commands. Inspect the peer output and logs to confirm peer initialization. This preflight confirms connectivity only; it does not test channels, BOLT 11 or BOLT 12 payments, or cooperative close.
+
+To stop the environment and delete its regtest data, including the Eclair volume:
+
+```bash
+bin/xbt down
+```
 
 ## Testnet4
 
