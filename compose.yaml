@@ -132,11 +132,49 @@ services:
     networks:
       - regtest
 
+  # XBT Eclair is built from the separate eclair-xbt checkout and is opt-in.
+  eclair:
+    image: ${ECLAIR_IMAGE:-eclair-xbt:local}
+    profiles: [eclair]
+    environment:
+      JAVA_OPTS: >-
+        -Xmx1g
+        -Declair.allow-unsafe-startup=true
+        -Declair.printToConsole
+        -Declair.chain=regtest
+        -Declair.node-alias=eclair
+        -Declair.server.binding-ip=0.0.0.0
+        -Declair.server.port=9735
+        -Declair.api.enabled=true
+        -Declair.api.binding-ip=0.0.0.0
+        -Declair.api.port=8080
+        -Declair.api.password=${ECLAIR_API_PASSWORD:-eclair-local-test}
+        -Declair.bitcoind.host=knots
+        -Declair.bitcoind.rpcport=18443
+        -Declair.bitcoind.rpcuser=${XBT_RPC_USER:?}
+        -Declair.bitcoind.rpcpassword=${XBT_RPC_PASSWORD:?}
+        -Declair.bitcoind.zmqblock=tcp://knots:29000
+        -Declair.bitcoind.zmqtx=tcp://knots:29001
+        -Declair.bitcoind.wallet=eclair
+        -Declair.xbt.regtest.blake2b-activation-height=${XBT_BLAKE2B_HEIGHT:?}
+        -Declair.xbt.regtest.rdts-expiry-time=${XBT_RDTS_EXPIRY:?}
+    depends_on:
+      knots:
+        condition: service_healthy
+    volumes:
+      - eclair-data:/data
+    ports:
+      - 127.0.0.1:19737:9735
+      - 127.0.0.1:18081:8080
+    networks:
+      - regtest
+
 volumes:
   knots-data:
   fulcrum-data:
   cln-data:
   lnd-data:
+  eclair-data:
 
 networks:
   regtest:

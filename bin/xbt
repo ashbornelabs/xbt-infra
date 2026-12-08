@@ -6,15 +6,18 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly ROOT
 readonly KNOTS_CONF=/etc/bitcoin/bitcoin.conf
 readonly MINER_WALLET=miner
+readonly ECLAIR_WALLET=eclair
 readonly INTEROP_PROFILE=interop
+readonly ECLAIR_PROFILE=eclair
 
 usage() {
   cat <<'EOF'
 Usage: bin/xbt <command> [arguments]
 
 Commands:
-  up [--interop]         Build and start the environment, then mine the initial blocks.
-                         --interop also starts the Lightning nodes.
+  up [--interop] [--eclair]
+                         Build and start the environment, then mine the initial blocks.
+                         --interop starts CLN and LND; --eclair starts them plus Eclair.
   down                   Stop the environment and delete its data.
   status                 Show the containers and the state of the chain.
   cli <args...>          Run bitcoin-cli on the Knots node.
@@ -78,6 +81,15 @@ ensure_miner_wallet() {
   fi
 }
 
+ensure_eclair_wallet() {
+  if knots_cli listwallets | grep -q "\"$ECLAIR_WALLET\""; then
+    return
+  fi
+  if ! knots_cli loadwallet "$ECLAIR_WALLET" >/dev/null 2>&1; then
+    knots_cli createwallet "$ECLAIR_WALLET" >/dev/null
+  fi
+}
+
 mine() {
   local blocks="$1" address="${2:-}"
   require_count "$blocks"
@@ -90,16 +102,22 @@ mine() {
 }
 
 cmd_up() {
-  local profiles=""
-  case "${1:-}" in
-    "") ;;
-    --interop) profiles="$INTEROP_PROFILE" ;;
-    *) die "usage: bin/xbt up [--interop]" ;;
-  esac
+  local start_interop=0 start_eclair=0
+  while (($#)); do
+    case "$1" in
+      --interop) start_interop=1 ;;
+      --eclair) start_interop=1; start_eclair=1 ;;
+      *) die "usage: bin/xbt up [--interop] [--eclair]" ;;
+    esac
+    shift
+  done
   # Knots stays in initial block download until it has blocks, and the other services wait for it to
   # leave it: mine first, then start them.
   compose up --detach --build --wait knots
   ensure_miner_wallet
+  if ((start_eclair)); then
+    ensure_eclair_wallet
+  fi
   local height
   height="$(knots_cli getblockcount)"
   if ((height < XBT_INITIAL_BLOCKS)); then
@@ -107,12 +125,27 @@ cmd_up() {
   else
     echo "height $height"
   fi
-  COMPOSE_PROFILES="$profiles" compose up --detach --build --wait
+  local profiles=()
+  if ((start_interop)); then
+    profiles+=("$INTEROP_PROFILE")
+  fi
+  if ((start_eclair)); then
+    profiles+=("$ECLAIR_PROFILE")
+  fi
+  local profile_list=""
+  local profile
+  for profile in "${profiles[@]}"; do
+    if [[ -n "$profile_list" ]]; then
+      profile_list+=,
+    fi
+    profile_list+="$profile"
+  done
+  COMPOSE_PROFILES="$profile_list" compose up --detach --build --wait
 }
 
 cmd_down() {
   # Name every profile, so that services started with one are removed too.
-  COMPOSE_PROFILES="$INTEROP_PROFILE" compose down --volumes --remove-orphans
+  COMPOSE_PROFILES="$INTEROP_PROFILE,$ECLAIR_PROFILE" compose down --volumes --remove-orphans
 }
 
 cmd_status() {
