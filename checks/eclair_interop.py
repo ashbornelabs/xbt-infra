@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Check Eclair's XBT peer-init compatibility with CLN and LND on regtest."""
+"""Run opt-in Eclair/CLN XBT interoperability checks on regtest."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import secrets
 import subprocess
 import sys
 import time
@@ -20,6 +21,13 @@ XBT_BOLT_COMMIT = "1f3d88f79c46bd39d06114f23fbbafbff035938a"
 CLN_SOURCE_COMMIT = "b874dfb349fb43b26955cc3ce4388695df03139b"
 LND_SOURCE_COMMIT = "f777b3b2a9bbbc2b2e35dad5fe898ec621c6fa9c"
 PEERS = (("CLN", "cln"), ("LND", "lnd"))
+CHANNEL_SAT = 1_000_000
+ECLAIR_PUSH_MSAT = 500_000_000
+PAYMENT_SAT = 50_000
+RETURN_PAYMENT_SAT = 20_000
+CONFIRMATIONS = 6
+SIGHASH_ALL_UNIFIED = 0x21
+CLOSING_FEERANGE = '["253perkw","100000perkw"]'
 
 
 def run_command(command: list[str]) -> str:
@@ -206,6 +214,162 @@ def connect_and_check_peer(checks: Checks, name: str, service: str, eclair_id: s
                 )
 
 
+def fund_cln(timeout: float) -> None:
+    xbt("fund", cln("newaddr")["p2tr"], "1")
+    wait_until(
+        lambda: any(output["status"] == "confirmed" for output in cln("listfunds")["outputs"]),
+        "CLN sees its funds",
+        timeout,
+    )
+
+
+def cln_channels(eclair_id: str) -> list[dict[str, Any]]:
+    return cln("listpeerchannels", eclair_id).get("channels", [])
+
+
+def open_cln_channel(checks: Checks, eclair_id: str, timeout: float) -> None:
+    if cln_channels(eclair_id):
+        raise RuntimeError("CLN already has a channel with Eclair; start with fresh Lightning volumes")
+    fund_cln(timeout)
+    result = cln(
+        "-k",
+        "fundchannel",
+        f"id={eclair_id}",
+        f"amount={CHANNEL_SAT}sat",
+        f"push_msat={ECLAIR_PUSH_MSAT}msat",
+    )
+    channel_type = result["channel_type"]["bits"]
+    checks.expect(channel_type == [12, 22, OPTION_UNIFIED_SIGS], "XBT channel type is [12, 22, 514]", channel_type)
+    xbt("mine", str(CONFIRMATIONS))
+    wait_until(
+        lambda: any(channel["state"] == "CHANNELD_NORMAL" for channel in cln_channels(eclair_id)),
+        "the channel is open on CLN",
+        timeout,
+    )
+    wait_until(
+        lambda: any(channel.get("state") == "NORMAL" for channel in eclair("channels")),
+        "the channel is open on Eclair",
+        timeout,
+    )
+
+
+def assert_bolt11_feature(checks: Checks, name: str, invoice: str) -> None:
+    features = int(cln("decode", invoice)["features"], 16)
+    checks.expect(has_either_bit(features, OPTION_BLAKE2B), f"{name} BOLT 11 invoice carries option_blake2b")
+
+
+def check_bolt11_payments(checks: Checks) -> None:
+    cln_label = f"eclair-bolt11-{secrets.token_hex(8)}"
+    cln_invoice = cln("invoice", f"{PAYMENT_SAT * 1000}msat", cln_label, "Eclair interop BOLT 11")["bolt11"]
+    assert_bolt11_feature(checks, "CLN", cln_invoice)
+    xbt("eclair", "payinvoice", f"--invoice={cln_invoice}", "--blocking=true")
+
+    def cln_invoice_paid() -> bool:
+        invoices = cln("listinvoices", cln_label)["invoices"]
+        return bool(invoices and invoices[0]["status"] == "paid")
+
+    wait_until(cln_invoice_paid, "CLN records Eclair's BOLT 11 payment", 60)
+    checks.expect(True, "Eclair pays a CLN BOLT 11 invoice")
+
+    eclair_invoice = eclair(
+        "createinvoice",
+        f"--amountMsat={RETURN_PAYMENT_SAT * 1000}",
+        "--description=CLN interop BOLT 11",
+    )["serialized"]
+    assert_bolt11_feature(checks, "Eclair", eclair_invoice)
+    result = cln("pay", eclair_invoice)
+    checks.expect(result["status"] == "complete", "CLN pays an Eclair BOLT 11 invoice", result["status"])
+
+
+def assert_bolt12_feature_fields(checks: Checks, name: str, decoded: dict[str, Any], fields: tuple[str, ...]) -> None:
+    for field in fields:
+        vector = decoded.get(field)
+        if not isinstance(vector, str):
+            checks.expect(False, f"{name} {field} carries option_blake2b", vector)
+            continue
+        checks.expect(
+            has_either_bit(int(vector, 16), OPTION_BLAKE2B),
+            f"{name} {field} carries option_blake2b",
+            vector,
+        )
+
+
+def check_bolt12_payments(checks: Checks) -> None:
+    eclair_offer_data = eclair("createoffer", "--description=Eclair CLN interop", f"--amountMsat={PAYMENT_SAT * 1000}")
+    eclair_offer = eclair_offer_data["encoded"]
+    eclair_offer_decoded = cln("decode", eclair_offer)
+    assert_bolt12_feature_fields(checks, "Eclair offer", eclair_offer_decoded, ("offer_features",))
+
+    fetched = cln("fetchinvoice", eclair_offer)
+    eclair_offer_invoice = fetched["invoice"]
+    decoded_invoice = cln("decode", eclair_offer_invoice)
+    assert_bolt12_feature_fields(
+        checks,
+        "Eclair offer response",
+        decoded_invoice,
+        ("offer_features", "invreq_features", "invoice_features"),
+    )
+    result = cln("pay", eclair_offer_invoice)
+    checks.expect(result["status"] == "complete", "CLN pays an Eclair BOLT 12 offer", result["status"])
+
+    cln_label = f"cln-bolt12-{secrets.token_hex(8)}"
+    cln_offer_data = cln(
+        "-k",
+        "offer",
+        f"amount={PAYMENT_SAT}sat",
+        "description=CLN Eclair interop",
+        f"label={cln_label}",
+    )
+    cln_offer = cln_offer_data["bolt12"]
+    cln_offer_decoded = cln("decode", cln_offer)
+    assert_bolt12_feature_fields(checks, "CLN offer", cln_offer_decoded, ("offer_features",))
+
+    xbt(
+        "eclair",
+        "payoffer",
+        f"--offer={cln_offer}",
+        f"--amountMsat={PAYMENT_SAT * 1000}",
+        "--blocking=true",
+    )
+    issued = cln("-k", "listinvoices", f"offer_id={cln_offer_data['offer_id']}")["invoices"]
+    paid_invoice = next((invoice for invoice in issued if invoice.get("status") == "paid"), None)
+    checks.expect(paid_invoice is not None, "CLN records Eclair's BOLT 12 offer payment")
+    if paid_invoice is not None and isinstance(paid_invoice.get("bolt12"), str):
+        decoded_paid_invoice = cln("decode", paid_invoice["bolt12"])
+        assert_bolt12_feature_fields(
+            checks,
+            "CLN offer response",
+            decoded_paid_invoice,
+            ("offer_features", "invreq_features", "invoice_features"),
+        )
+    elif paid_invoice is not None:
+        checks.expect(False, "CLN offer response includes a decodable BOLT 12 invoice", paid_invoice)
+
+
+def check_cooperative_close(checks: Checks, eclair_id: str) -> None:
+    result = cln("-k", "close", f"id={eclair_id}", f"feerange={CLOSING_FEERANGE}")
+    checks.expect(result.get("type") == "mutual", "CLN and Eclair complete a cooperative close", result.get("type"))
+    if result.get("type") != "mutual":
+        return
+    closing_tx = knots("decoderawtransaction", result["txs"][0])
+    witness = closing_tx["vin"][0]["txinwitness"]
+    signatures = witness[1:3]
+    sighash_types = [int(signature[-2:], 16) for signature in signatures]
+    checks.expect(
+        len(witness) == 4 and sighash_types == [SIGHASH_ALL_UNIFIED] * 2,
+        "both cooperative-close signatures use SIGHASH_ALL_UNIFIED",
+        witness,
+    )
+    xbt("mine", "1")
+
+
+def check_cln_interop(checks: Checks, eclair_id: str, timeout: float) -> None:
+    open_cln_channel(checks, eclair_id, timeout)
+    check_bolt11_payments(checks)
+    check_bolt12_payments(checks)
+    check_cooperative_close(checks, eclair_id)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -229,6 +393,7 @@ def run(args: argparse.Namespace) -> int:
     eclair_id = str(eclair_info["nodeId"])
     for name, service in PEERS:
         connect_and_check_peer(checks, name, service, eclair_id, args.timeout)
+    check_cln_interop(checks, eclair_id, args.timeout)
     if checks.failures:
         print(f"{checks.failures} check(s) failed", file=sys.stderr)
         return 1
