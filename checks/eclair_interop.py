@@ -523,9 +523,7 @@ def check_lnd_interop(checks: Checks, eclair_id: str, timeout: float) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--eclair-source-commit", required=True, help="git commit used to build the Eclair image"
-    )
+    parser.add_argument("--eclair-source-commit", required=True, help="git commit used to build the Eclair image")
     parser.add_argument("--eclair-source-state", choices=("clean", "dirty"), required=True)
     parser.add_argument(
         "--timeout", type=float, default=60, help="seconds to wait for peer init (default: %(default)s)"
