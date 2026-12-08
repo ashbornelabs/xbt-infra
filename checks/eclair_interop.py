@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run opt-in Eclair/CLN XBT interoperability checks on regtest."""
+"""Run opt-in Eclair/CLN/LND XBT interoperability checks on regtest."""
 
 from __future__ import annotations
 
@@ -58,6 +58,18 @@ def eclair(*args: str) -> Any:  # noqa: ANN401
 
 def knots(*args: str) -> Any:  # noqa: ANN401
     return json_output("cli", *args)
+
+
+def json_values(output: str) -> list[Any]:
+    """Decode JSON values concatenated by LND's streaming CLI commands."""
+    decoder = json.JSONDecoder()
+    values = []
+    remaining = output.lstrip()
+    while remaining:
+        value, end = decoder.raw_decode(remaining)
+        values.append(value)
+        remaining = remaining[end:].lstrip()
+    return values
 
 
 def container_image(service: str) -> dict[str, str]:
@@ -370,6 +382,145 @@ def check_cln_interop(checks: Checks, eclair_id: str, timeout: float) -> None:
     check_cooperative_close(checks, eclair_id)
 
 
+def fund_lnd(timeout: float) -> None:
+    address = lnd("newaddress", "p2wkh")["address"]
+    xbt("fund", address, "1")
+    wait_until(
+        lambda: int(lnd("walletbalance")["confirmed_balance"]) > 0,
+        "LND sees its funds",
+        timeout,
+    )
+
+
+def lnd_channels(eclair_id: str) -> list[dict[str, Any]]:
+    return [channel for channel in lnd("listchannels")["channels"] if channel["remote_pubkey"] == eclair_id]
+
+
+def open_lnd_channel(checks: Checks, eclair_id: str, timeout: float) -> None:
+    if lnd_channels(eclair_id):
+        raise RuntimeError("LND already has a channel with Eclair; start with fresh Lightning volumes")
+    fund_lnd(timeout)
+    xbt(
+        "lnd",
+        "openchannel",
+        f"--node_key={eclair_id}",
+        f"--local_amt={CHANNEL_SAT}",
+        f"--push_amt={ECLAIR_PUSH_MSAT // 1000}",
+        "--sat_per_vbyte=1",
+    )
+    xbt("mine", str(CONFIRMATIONS))
+    wait_until(
+        lambda: any(channel["active"] for channel in lnd_channels(eclair_id)),
+        "the channel is open on LND",
+        timeout,
+    )
+    wait_until(
+        lambda: any(channel.get("state") == "NORMAL" for channel in eclair("channels")),
+        "the channel is open on Eclair",
+        timeout,
+    )
+    channel = next(channel for channel in lnd_channels(eclair_id) if channel["active"])
+    checks.expect(channel.get("unified_sigs") is True, "LND marks the Eclair channel as using unified signatures")
+
+
+def lnd_pay_bolt11(invoice: str) -> dict[str, Any]:
+    outcomes = json_values(xbt("lnd", "payinvoice", "--force", "--json", invoice))
+    if not outcomes:
+        raise ValueError("LND payinvoice returned no payment updates")
+    return outcomes[-1]
+
+
+def check_lnd_bolt11_payments(checks: Checks) -> None:
+    lnd_invoice = lnd("addinvoice", "--amt", str(PAYMENT_SAT))["payment_request"]
+    assert_bolt11_feature(checks, "LND", lnd_invoice)
+    eclair("payinvoice", f"--invoice={lnd_invoice}", "--blocking=true")
+    payment_hash = lnd("decodepayreq", lnd_invoice)["payment_hash"]
+    wait_until(
+        lambda: lnd("lookupinvoice", payment_hash)["state"] == "SETTLED",
+        "LND records Eclair's BOLT 11 payment",
+        60,
+    )
+    checks.expect(True, "Eclair pays an LND BOLT 11 invoice")
+
+    eclair_invoice = eclair(
+        "createinvoice",
+        f"--amountMsat={RETURN_PAYMENT_SAT * 1000}",
+        "--description=LND interop BOLT 11",
+    )["serialized"]
+    assert_bolt11_feature(checks, "Eclair", eclair_invoice)
+    result = lnd_pay_bolt11(eclair_invoice)
+    checks.expect(result["status"] == "SUCCEEDED", "LND pays an Eclair BOLT 11 invoice", result["status"])
+
+
+def check_lnd_bolt12_payments(checks: Checks) -> None:
+    eclair_offer = eclair(
+        "createoffer",
+        "--description=Eclair LND interop",
+        f"--amountMsat={PAYMENT_SAT * 1000}",
+    )["encoded"]
+    assert_bolt12_feature_fields(checks, "Eclair offer", cln("decode", eclair_offer), ("offer_features",))
+
+    fetched = lnd("offer", "fetchinvoice", eclair_offer)
+    eclair_offer_invoice = fetched["bolt12"]
+    assert_bolt12_feature_fields(
+        checks,
+        "Eclair offer response",
+        cln("decode", eclair_offer_invoice),
+        ("offer_features", "invreq_features", "invoice_features"),
+    )
+    payment = lnd("offer", "pay", f"--invoice={eclair_offer_invoice}")
+    checks.expect(bool(payment.get("payment_preimage")), "LND pays an Eclair BOLT 12 offer")
+
+    created = lnd(
+        "offer",
+        "create",
+        "--description=LND Eclair interop",
+        f"--amount_msat={PAYMENT_SAT * 1000}",
+        f"--label=lnd-eclair-{secrets.token_hex(8)}",
+    )["offer"]
+    lnd_offer = created["bolt12"]
+    assert_bolt12_feature_fields(checks, "LND offer", cln("decode", lnd_offer), ("offer_features",))
+
+    eclair(
+        "payoffer",
+        f"--offer={lnd_offer}",
+        f"--amountMsat={PAYMENT_SAT * 1000}",
+        "--blocking=true",
+    )
+    issued = lnd("offer", "invoices", f"--offer_id={created['offer_id']}")["invoices"]
+    settled_invoice = next((invoice for invoice in issued if invoice["state"] == "SETTLED"), None)
+    checks.expect(settled_invoice is not None, "LND records Eclair's BOLT 12 offer payment")
+    if settled_invoice is not None:
+        assert_bolt12_feature_fields(
+            checks,
+            "LND offer response",
+            cln("decode", settled_invoice["bolt12"]),
+            ("offer_features", "invreq_features", "invoice_features"),
+        )
+
+
+def check_lnd_cooperative_close(checks: Checks, eclair_id: str) -> None:
+    channel = next(channel for channel in lnd_channels(eclair_id) if channel["active"])
+    result = lnd("closechannel", f"--chan_point={channel['channel_point']}", "--sat_per_vbyte=1")
+    txid = result["closing_txid"]
+    witness = knots("getrawtransaction", txid, "true")["vin"][0]["txinwitness"]
+    signatures = witness[1:3]
+    sighash_types = [int(signature[-2:], 16) for signature in signatures]
+    checks.expect(
+        len(witness) == 4 and sighash_types == [SIGHASH_ALL_UNIFIED] * 2,
+        "both Eclair-LND cooperative-close signatures use SIGHASH_ALL_UNIFIED",
+        witness,
+    )
+    xbt("mine", "1")
+
+
+def check_lnd_interop(checks: Checks, eclair_id: str, timeout: float) -> None:
+    open_lnd_channel(checks, eclair_id, timeout)
+    check_lnd_bolt11_payments(checks)
+    check_lnd_bolt12_payments(checks)
+    check_lnd_cooperative_close(checks, eclair_id)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -394,6 +545,7 @@ def run(args: argparse.Namespace) -> int:
     for name, service in PEERS:
         connect_and_check_peer(checks, name, service, eclair_id, args.timeout)
     check_cln_interop(checks, eclair_id, args.timeout)
+    check_lnd_interop(checks, eclair_id, args.timeout)
     if checks.failures:
         print(f"{checks.failures} check(s) failed", file=sys.stderr)
         return 1
