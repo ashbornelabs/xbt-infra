@@ -32,8 +32,8 @@ SIGHASH_ALL_UNIFIED = 0x21
 CLOSING_FEERANGE = '["253perkw","100000perkw"]'
 
 
-def run_command(command: list[str]) -> str:
-    result = subprocess.run(command, check=True, capture_output=True, text=True)
+def run_command(command: list[str], timeout: float | None = None) -> str:
+    result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=timeout)
     return result.stdout.strip()
 
 
@@ -54,8 +54,9 @@ def lnd(*args: str) -> Any:  # noqa: ANN401
     return json_output("lnd", *args)
 
 
-def eclair(*args: str) -> Any:  # noqa: ANN401
-    return json_output("eclair", *args)
+def eclair(*args: str, timeout: float | None = None) -> Any:  # noqa: ANN401
+    output = run_command([str(XBT), "eclair", *args], timeout=timeout)
+    return json.loads(output)
 
 
 def knots(*args: str) -> Any:  # noqa: ANN401
@@ -108,6 +109,33 @@ def wait_until(condition: Callable[[], bool], description: str, timeout: float) 
         if time.monotonic() >= deadline:
             raise TimeoutError(f"timed out after {timeout}s waiting for {description}")
         time.sleep(0.5)
+
+
+def wait_for_eclair_api(timeout: float) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    last_error = "Eclair API has not returned a valid getinfo response"
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"timed out after {timeout}s waiting for Eclair API readiness; {last_error}")
+        try:
+            info = eclair("getinfo", timeout=remaining)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            detail = getattr(error, "stderr", None) or getattr(error, "stdout", None) or str(error)
+            last_error = str(detail).strip()
+        else:
+            if (
+                isinstance(info, dict)
+                and isinstance(info.get("nodeId"), str)
+                and isinstance(info.get("features"), dict)
+            ):
+                return info
+            last_error = f"unexpected getinfo response: {info!r}"
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"timed out after {timeout}s waiting for Eclair API readiness; {last_error}")
+        time.sleep(min(0.5, remaining))
 
 
 class Checks:
@@ -528,13 +556,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eclair-source-commit", required=True, help="git commit used to build the Eclair image")
     parser.add_argument("--eclair-source-state", choices=("clean", "dirty"), required=True)
     parser.add_argument(
-        "--timeout", type=float, default=60, help="seconds to wait for peer init (default: %(default)s)"
+        "--timeout", type=float, default=60, help="seconds to wait for Eclair API and peer init (default: %(default)s)"
     )
     return parser.parse_args()
 
 
 def run(args: argparse.Namespace) -> int:
-    eclair_info = eclair("getinfo")
+    eclair_info = wait_for_eclair_api(args.timeout)
     metadata = collect_metadata(args, eclair_info)
     print("run metadata:")
     print(json.dumps(metadata, indent=2, sort_keys=True))
