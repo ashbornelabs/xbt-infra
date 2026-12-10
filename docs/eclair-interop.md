@@ -80,7 +80,7 @@ Keep a run record with:
 - Date and time, xbt-infra branch and commit, the exact command, and the saved harness output.
 - Eclair source commit and clean/dirty state. For a dirty checkout, preserve the patch and any untracked source files needed to recreate the image.
 - The versions, image references and image IDs printed in the metadata. The IDs identify the local images used by that run; they do not prove that a published image was built from a particular source commit.
-- Treat the CLN and LND commits printed by the harness as audited source references. Verify the configured image tags against those source revisions separately; a tag or digest alone is not cryptographic build provenance.
+- The harness records the configured CLN and LND source targets (tag and commit) separately from the image reference and image ID. These are intended source revisions, not proof that the images were built from those commits. Verify any source-to-image provenance separately; a tag or digest alone is not cryptographic build provenance.
 - Pass/fail outcome for each pair and scenario, plus relevant container logs for failures.
 - Any manual setup differences and limitations observed.
 
