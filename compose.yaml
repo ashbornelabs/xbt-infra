@@ -153,7 +153,7 @@ services:
         -Declair.bitcoind.rpcport=18443
         -Declair.bitcoind.rpcuser=${XBT_RPC_USER:?}
         -Declair.bitcoind.rpcpassword=${XBT_RPC_PASSWORD:?}
-        -Declair.bitcoind.zmqblock=tcp://knots:29000
+        -Declair.bitcoind.zmqblock=tcp://knots:29002
         -Declair.bitcoind.zmqtx=tcp://knots:29001
         -Declair.bitcoind.wallet=eclair
         -Declair.xbt.regtest.blake2b-activation-height=${XBT_BLAKE2B_HEIGHT:?}

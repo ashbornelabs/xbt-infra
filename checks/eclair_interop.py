@@ -31,7 +31,7 @@ RETURN_PAYMENT_SAT = 20_000
 SIGHASH_ALL_UNIFIED = 0x21
 CLOSING_FEERANGE = '["253perkw","100000perkw"]'
 ECLAIR_FUNDING_WAIT_STATES = {"WAIT_FOR_FUNDING_CONFIRMED", "WAIT_FOR_DUAL_FUNDING_CONFIRMED"}
-CLN_FUNDING_WAIT = re.compile(r"Funding needs (\d+) more confirmations to be ready\.")
+CLN_FUNDING_WAIT = re.compile(r"(?:[^:]+:)?Funding needs (\d+) more confirmations to be ready\.")
 
 
 def run_command(command: list[str], timeout: float | None = None) -> str:

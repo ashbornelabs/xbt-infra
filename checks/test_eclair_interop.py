@@ -2,11 +2,24 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import unittest
 from unittest.mock import patch
 
 from checks import eclair_interop
+
+
+class EclairZmqConfigTests(unittest.TestCase):
+    def test_eclair_block_endpoint_matches_knots_hashblock_publisher(self) -> None:
+        compose = (eclair_interop.ROOT / "compose.yaml").read_text()
+        knots_config = (eclair_interop.ROOT / "config/bitcoin.regtest.conf").read_text()
+        knots_hashblock = re.search(r"(?m)^zmqpubhashblock=tcp://0\.0\.0\.0:(\d+)$", knots_config)
+        eclair_block = re.search(r"(?m)^\s*-Declair\.bitcoind\.zmqblock=tcp://knots:(\d+)$", compose)
+
+        self.assertIsNotNone(knots_hashblock)
+        self.assertIsNotNone(eclair_block)
+        self.assertEqual(eclair_block.group(1), knots_hashblock.group(1))
 
 
 class WaitForEclairApiTests(unittest.TestCase):
@@ -60,6 +73,10 @@ class ChannelConfirmationWaitTests(unittest.TestCase):
             eclair_interop.cln_confirmation_countdown({"status": ["Funding needs 2 more confirmations to be ready."]}),
             2,
         )
+        prefixed_status = "CHANNELD_AWAITING_LOCKIN:Funding needs 8 more confirmations to be ready."
+        self.assertEqual(eclair_interop.cln_confirmation_countdown({"status": [prefixed_status]}), 8)
+        self.assertTrue(eclair_interop.cln_waiting_for_confirmation({"status": [prefixed_status]}))
+        self.assertTrue(eclair_interop.confirmation_wait_required("CLN", [], [{"status": [prefixed_status]}], []))
         self.assertTrue(
             eclair_interop.cln_waiting_for_confirmation(
                 {"status": ["They've confirmed channel ready, we haven't yet."]}
@@ -76,10 +93,12 @@ class ChannelConfirmationWaitTests(unittest.TestCase):
             "peer_open": False,
             "eclair_open": False,
             "confirmation_wait": True,
-            "heights": {"knots": 101, "eclair": 100, "peer": 101},
+            "heights": {"knots": 101, "eclair": 100, "peer": 100},
         }
         self.assertFalse(eclair_interop.should_mine_confirmation_block(snapshot))
         snapshot["heights"]["eclair"] = 101
+        self.assertFalse(eclair_interop.should_mine_confirmation_block(snapshot))
+        snapshot["heights"]["peer"] = 101
         self.assertTrue(eclair_interop.should_mine_confirmation_block(snapshot))
 
     def test_wait_mines_only_when_needed_and_returns_after_both_nodes_open(self) -> None:
@@ -101,6 +120,18 @@ class ChannelConfirmationWaitTests(unittest.TestCase):
             "confirmation_wait": False,
             "heights": {"knots": 102, "eclair": 102, "peer": 102},
         }
+        peer_open_only = {
+            "peer_open": True,
+            "eclair_open": False,
+            "confirmation_wait": False,
+            "heights": {"knots": 102, "eclair": 102, "peer": 102},
+        }
+        eclair_open_only = {
+            "peer_open": False,
+            "eclair_open": True,
+            "confirmation_wait": False,
+            "heights": {"knots": 102, "eclair": 102, "peer": 102},
+        }
         opened = {
             "peer_open": True,
             "eclair_open": True,
@@ -111,7 +142,7 @@ class ChannelConfirmationWaitTests(unittest.TestCase):
             patch.object(
                 eclair_interop,
                 "channel_snapshot",
-                side_effect=[behind, ready_to_mine, awaiting_peer_ready, opened],
+                side_effect=[behind, ready_to_mine, awaiting_peer_ready, peer_open_only, eclair_open_only, opened],
             ),
             patch.object(eclair_interop, "xbt") as xbt,
             patch.object(eclair_interop.time, "monotonic", return_value=0),
@@ -120,7 +151,7 @@ class ChannelConfirmationWaitTests(unittest.TestCase):
             eclair_interop.wait_for_channel_open("CLN", "eclair-id", 10)
 
         xbt.assert_called_once_with("mine", "1", timeout=10)
-        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(sleep.call_count, 4)
 
     def test_channel_wait_timeout_includes_last_state(self) -> None:
         snapshot = {
