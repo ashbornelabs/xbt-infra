@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import secrets
 import subprocess
 import sys
@@ -27,39 +28,40 @@ CHANNEL_SAT = 1_000_000
 ECLAIR_PUSH_MSAT = 500_000_000
 PAYMENT_SAT = 50_000
 RETURN_PAYMENT_SAT = 20_000
-CONFIRMATIONS = 6
 SIGHASH_ALL_UNIFIED = 0x21
 CLOSING_FEERANGE = '["253perkw","100000perkw"]'
+ECLAIR_FUNDING_WAIT_STATES = {"WAIT_FOR_FUNDING_CONFIRMED", "WAIT_FOR_DUAL_FUNDING_CONFIRMED"}
+CLN_FUNDING_WAIT = re.compile(r"Funding needs (\d+) more confirmations to be ready\.")
 
 
-def run_command(command: list[str]) -> str:
-    result = subprocess.run(command, check=True, capture_output=True, text=True)
+def run_command(command: list[str], timeout: float | None = None) -> str:
+    result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=timeout)
     return result.stdout.strip()
 
 
-def xbt(*args: str) -> str:
-    return run_command([str(XBT), *args])
+def xbt(*args: str, timeout: float | None = None) -> str:
+    return run_command([str(XBT), *args], timeout=timeout)
 
 
-def json_output(*args: str) -> Any:  # noqa: ANN401
-    return json.loads(xbt(*args))
+def json_output(*args: str, timeout: float | None = None) -> Any:  # noqa: ANN401
+    return json.loads(xbt(*args, timeout=timeout))
 
 
-def cln(*args: str) -> Any:  # noqa: ANN401
+def cln(*args: str, timeout: float | None = None) -> Any:  # noqa: ANN401
     # -N none drops progress notifications some CLN commands print before their JSON reply.
-    return json_output("cln", "-N", "none", *args)
+    return json_output("cln", "-N", "none", *args, timeout=timeout)
 
 
-def lnd(*args: str) -> Any:  # noqa: ANN401
-    return json_output("lnd", *args)
+def lnd(*args: str, timeout: float | None = None) -> Any:  # noqa: ANN401
+    return json_output("lnd", *args, timeout=timeout)
 
 
-def eclair(*args: str) -> Any:  # noqa: ANN401
-    return json_output("eclair", *args)
+def eclair(*args: str, timeout: float | None = None) -> Any:  # noqa: ANN401
+    return json_output("eclair", *args, timeout=timeout)
 
 
-def knots(*args: str) -> Any:  # noqa: ANN401
-    return json_output("cli", *args)
+def knots(*args: str, timeout: float | None = None) -> Any:  # noqa: ANN401
+    return json_output("cli", *args, timeout=timeout)
 
 
 def json_values(output: str) -> list[Any]:
@@ -108,6 +110,33 @@ def wait_until(condition: Callable[[], bool], description: str, timeout: float) 
         if time.monotonic() >= deadline:
             raise TimeoutError(f"timed out after {timeout}s waiting for {description}")
         time.sleep(0.5)
+
+
+def wait_for_eclair_api(timeout: float) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    last_error = "Eclair API has not returned a valid getinfo response"
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"timed out after {timeout}s waiting for Eclair API readiness; {last_error}")
+        try:
+            info = eclair("getinfo", timeout=remaining)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            detail = getattr(error, "stderr", None) or getattr(error, "stdout", None) or str(error)
+            last_error = str(detail).strip()
+        else:
+            if (
+                isinstance(info, dict)
+                and isinstance(info.get("nodeId"), str)
+                and isinstance(info.get("features"), dict)
+            ):
+                return info
+            last_error = f"unexpected getinfo response: {info!r}"
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"timed out after {timeout}s waiting for Eclair API readiness; {last_error}")
+        time.sleep(min(0.5, remaining))
 
 
 class Checks:
@@ -237,8 +266,156 @@ def fund_cln(timeout: float) -> None:
     )
 
 
-def cln_channels(eclair_id: str) -> list[dict[str, Any]]:
-    return cln("listpeerchannels", eclair_id).get("channels", [])
+def cln_channels(eclair_id: str, timeout: float | None = None) -> list[dict[str, Any]]:
+    return cln("listpeerchannels", eclair_id, timeout=timeout).get("channels", [])
+
+
+def eclair_channels(eclair_id: str, timeout: float | None = None) -> list[dict[str, Any]]:
+    channels = eclair("channels", timeout=timeout)
+    return [channel for channel in channels if peer_id(channel) == eclair_id]
+
+
+def lnd_channels(eclair_id: str, timeout: float | None = None) -> list[dict[str, Any]]:
+    channels = lnd("listchannels", timeout=timeout).get("channels", [])
+    return [channel for channel in channels if channel.get("remote_pubkey") == eclair_id]
+
+
+def lnd_pending_open_channels(eclair_id: str, timeout: float | None = None) -> list[dict[str, Any]]:
+    pending = lnd("pendingchannels", timeout=timeout).get("pending_open_channels", [])
+    return [channel for channel in pending if channel.get("channel", {}).get("remote_node_pub") == eclair_id]
+
+
+def cln_confirmation_countdown(channel: dict[str, Any]) -> int | None:
+    statuses = channel.get("status", [])
+    if isinstance(statuses, str):
+        statuses = [statuses]
+    if not isinstance(statuses, list) or not statuses or not isinstance(statuses[-1], str):
+        return None
+    status = statuses[-1]
+    match = CLN_FUNDING_WAIT.fullmatch(status)
+    if match:
+        return int(match.group(1))
+    if "confirmed channel ready" in status or "Channel ready for use" in status or "Funding depth reached" in status:
+        return 0
+    return None
+
+
+def cln_waiting_for_confirmation(channel: dict[str, Any]) -> bool:
+    if (cln_confirmation_countdown(channel) or 0) > 0:
+        return True
+    statuses = channel.get("status", [])
+    if isinstance(statuses, str):
+        statuses = [statuses]
+    return bool(statuses) and statuses[-1] == "They've confirmed channel ready, we haven't yet."
+
+
+def command_before_deadline(deadline: float, description: str, command: Callable[..., Any], *args: str) -> Any:  # noqa: ANN401
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(f"timed out waiting for {description}")
+    return command(*args, timeout=remaining)
+
+
+def confirmation_wait_required(
+    peer_name: str,
+    eclair_states: list[Any],
+    peer_channels: list[dict[str, Any]],
+    pending_channels: list[dict[str, Any]],
+) -> bool:
+    if any(state in ECLAIR_FUNDING_WAIT_STATES for state in eclair_states):
+        return True
+    if peer_name == "CLN":
+        return any(cln_waiting_for_confirmation(channel) for channel in peer_channels)
+    if peer_name == "LND":
+        return any(int(channel.get("confirmations_until_active", 0)) > 0 for channel in pending_channels)
+    raise ValueError(f"unsupported channel peer: {peer_name}")
+
+
+def should_mine_confirmation_block(snapshot: dict[str, Any]) -> bool:
+    if snapshot["peer_open"] and snapshot["eclair_open"]:
+        return False
+    heights = snapshot["heights"]
+    nodes_caught_up = heights["eclair"] >= heights["knots"] and heights["peer"] >= heights["knots"]
+    return snapshot["confirmation_wait"] and nodes_caught_up
+
+
+def channel_snapshot(peer_name: str, eclair_id: str, deadline: float) -> dict[str, Any]:
+    knots_height = int(command_before_deadline(deadline, "Knots height", knots, "getblockchaininfo")["blocks"])
+    eclair_info = command_before_deadline(deadline, "Eclair getinfo", eclair, "getinfo")
+    eclair_peer_channels = command_before_deadline(deadline, "Eclair channels", eclair_channels, eclair_id)
+    eclair_states = [channel.get("state") for channel in eclair_peer_channels]
+    pending_channels: list[dict[str, Any]] = []
+
+    if peer_name == "CLN":
+        peer_channels = command_before_deadline(deadline, "CLN channel state", cln_channels, eclair_id)
+        peer_states = [channel.get("state") for channel in peer_channels]
+        peer_status = [channel.get("status", []) for channel in peer_channels]
+        countdowns = [cln_confirmation_countdown(channel) for channel in peer_channels]
+        peer_open = any(state == "CHANNELD_NORMAL" for state in peer_states)
+        peer_height = int(command_before_deadline(deadline, "CLN block height", cln, "getinfo")["blockheight"])
+    elif peer_name == "LND":
+        peer_channels = command_before_deadline(deadline, "LND channel state", lnd_channels, eclair_id)
+        peer_states = ["ACTIVE" if channel.get("active") else "INACTIVE" for channel in peer_channels]
+        pending_channels = command_before_deadline(
+            deadline, "LND pending channel state", lnd_pending_open_channels, eclair_id
+        )
+        countdowns = [int(channel.get("confirmations_until_active", 0)) for channel in pending_channels]
+        peer_status = [{"confirmations_until_active": count} for count in countdowns]
+        peer_open = any(channel.get("active") is True for channel in peer_channels)
+        peer_height = int(command_before_deadline(deadline, "LND block height", lnd, "getinfo")["block_height"])
+    else:
+        raise ValueError(f"unsupported channel peer: {peer_name}")
+
+    return {
+        "peer": peer_name,
+        "eclair_state": eclair_states,
+        "peer_state": peer_states,
+        "peer_status": peer_status,
+        "confirmation_countdowns": countdowns,
+        "confirmation_wait": confirmation_wait_required(
+            peer_name,
+            eclair_states,
+            peer_channels,
+            pending_channels,
+        ),
+        "eclair_open": "NORMAL" in eclair_states,
+        "peer_open": peer_open,
+        "heights": {
+            "knots": knots_height,
+            "eclair": int(eclair_info["blockHeight"]),
+            "peer": peer_height,
+        },
+    }
+
+
+def wait_for_channel_open(peer_name: str, eclair_id: str, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    last_snapshot: dict[str, Any] = {}
+    description = f"{peer_name} and Eclair to report an open channel"
+    while True:
+        try:
+            snapshot = channel_snapshot(peer_name, eclair_id, deadline)
+        except (subprocess.TimeoutExpired, TimeoutError) as error:
+            raise TimeoutError(
+                f"timed out after {timeout}s waiting for {description}; last state: {last_snapshot}"
+            ) from error
+        last_snapshot = snapshot
+        if snapshot["peer_open"] and snapshot["eclair_open"]:
+            return
+
+        if should_mine_confirmation_block(snapshot):
+            try:
+                command_before_deadline(deadline, description, xbt, "mine", "1")
+            except (subprocess.TimeoutExpired, TimeoutError) as error:
+                raise TimeoutError(
+                    f"timed out after {timeout}s waiting for {description}; last state: {last_snapshot}"
+                ) from error
+            continue
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"timed out after {timeout}s waiting for {description}; last state: {last_snapshot}")
+        time.sleep(min(0.5, remaining))
 
 
 def open_cln_channel(checks: Checks, eclair_id: str, timeout: float) -> None:
@@ -254,17 +431,7 @@ def open_cln_channel(checks: Checks, eclair_id: str, timeout: float) -> None:
     )
     channel_type = result["channel_type"]["bits"]
     checks.expect(channel_type == [12, 22, OPTION_UNIFIED_SIGS], "XBT channel type is [12, 22, 514]", channel_type)
-    xbt("mine", str(CONFIRMATIONS))
-    wait_until(
-        lambda: any(channel["state"] == "CHANNELD_NORMAL" for channel in cln_channels(eclair_id)),
-        "the channel is open on CLN",
-        timeout,
-    )
-    wait_until(
-        lambda: any(channel.get("state") == "NORMAL" for channel in eclair("channels")),
-        "the channel is open on Eclair",
-        timeout,
-    )
+    wait_for_channel_open("CLN", eclair_id, timeout)
 
 
 def assert_bolt11_feature(checks: Checks, name: str, invoice: str) -> None:
@@ -394,10 +561,6 @@ def fund_lnd(timeout: float) -> None:
     )
 
 
-def lnd_channels(eclair_id: str) -> list[dict[str, Any]]:
-    return [channel for channel in lnd("listchannels")["channels"] if channel["remote_pubkey"] == eclair_id]
-
-
 def open_lnd_channel(checks: Checks, eclair_id: str, timeout: float) -> None:
     if lnd_channels(eclair_id):
         raise RuntimeError("LND already has a channel with Eclair; start with fresh Lightning volumes")
@@ -410,17 +573,7 @@ def open_lnd_channel(checks: Checks, eclair_id: str, timeout: float) -> None:
         f"--push_amt={ECLAIR_PUSH_MSAT // 1000}",
         "--sat_per_vbyte=1",
     )
-    xbt("mine", str(CONFIRMATIONS))
-    wait_until(
-        lambda: any(channel["active"] for channel in lnd_channels(eclair_id)),
-        "the channel is open on LND",
-        timeout,
-    )
-    wait_until(
-        lambda: any(channel.get("state") == "NORMAL" for channel in eclair("channels")),
-        "the channel is open on Eclair",
-        timeout,
-    )
+    wait_for_channel_open("LND", eclair_id, timeout)
     channel = next(channel for channel in lnd_channels(eclair_id) if channel["active"])
     checks.expect(channel.get("unified_sigs") is True, "LND marks the Eclair channel as using unified signatures")
 
@@ -528,13 +681,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eclair-source-commit", required=True, help="git commit used to build the Eclair image")
     parser.add_argument("--eclair-source-state", choices=("clean", "dirty"), required=True)
     parser.add_argument(
-        "--timeout", type=float, default=60, help="seconds to wait for peer init (default: %(default)s)"
+        "--timeout", type=float, default=60, help="seconds to wait for Eclair API and peer init (default: %(default)s)"
     )
     return parser.parse_args()
 
 
 def run(args: argparse.Namespace) -> int:
-    eclair_info = eclair("getinfo")
+    eclair_info = wait_for_eclair_api(args.timeout)
     metadata = collect_metadata(args, eclair_info)
     print("run metadata:")
     print(json.dumps(metadata, indent=2, sort_keys=True))
