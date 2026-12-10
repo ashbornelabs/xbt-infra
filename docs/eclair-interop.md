@@ -66,6 +66,8 @@ python3 checks/eclair_interop.py \
 
 The check exits nonzero if a command fails, a required feature marker is missing, a payment or channel check fails, or it cannot complete a cooperative close. `--timeout` controls waits for peer and channel readiness.
 
+For channel opening, the harness reads Eclair's channel state and the peer's channel state to determine whether more funding confirmations are needed. It does not assume a fixed confirmation depth. When a node reports that it still needs confirmations, the harness mines one block at a time after both Lightning nodes have caught up with Knots. It returns only after both Eclair and its peer report the channel open. If the wait times out, the error includes the last observed channel states and block heights to help diagnose the stall.
+
 For node diagnostics, save these alongside the output if a check fails:
 
 ```bash
