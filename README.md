@@ -10,8 +10,8 @@ It runs an XBT regtest network with a Knots node, an Electrum server and Lightni
 |---|---|---|
 | `knots` | [Bitcoin Knots](https://github.com/bitcoinknots/bitcoin) 29.4.3 | The XBT node, in regtest. BLAKE2b and the RDTS (BIP 110) rules activate at height 150. |
 | `fulcrum` | [Fulcrum](https://github.com/privkeyio/Fulcrum) 2.1.4 with BLAKE2b | Electrum server for wallets and Lightning clients. |
-| `cln` | [Core Lightning fork](https://github.com/privkeyio/lightning) 26.06.10-blake2b.1 | Lightning node, with `--interop` or `--eclair`. |
-| `lnd` | [Lightning Fork](https://github.com/paulscode/lightning-fork) 0.21.8-beta-blake2b.24.1 | Lightning node, with `--interop` or `--eclair`. |
+| `cln` | [Core Lightning fork](https://github.com/privkeyio/lightning) 26.06.10-blake2b.3 | Lightning node, with `--interop` or `--eclair`. |
+| `lnd` | [Lightning Fork](https://github.com/paulscode/lightning-fork) 0.21.8-beta-blake2b.24.6 | Lightning node, with `--interop` or `--eclair`. |
 | `eclair` | [XBT Eclair](https://github.com/ashbornelabs/eclair-xbt), built locally | Optional Lightning node, with `--eclair`; uses the shared Knots chain and its own Knots wallet. |
 
 The chain starts with 200 blocks: 80-byte headers up to height 149, and 164-byte version 2 headers from height 150. Clients therefore see both formats, as they do when they sync mainnet.

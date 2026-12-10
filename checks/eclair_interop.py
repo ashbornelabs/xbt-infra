@@ -18,8 +18,10 @@ XBT = ROOT / "bin" / "xbt"
 OPTION_BLAKE2B = 512
 OPTION_UNIFIED_SIGS = 514
 XBT_BOLT_COMMIT = "1f3d88f79c46bd39d06114f23fbbafbff035938a"
-CLN_SOURCE_COMMIT = "b874dfb349fb43b26955cc3ce4388695df03139b"
-LND_SOURCE_COMMIT = "f777b3b2a9bbbc2b2e35dad5fe898ec621c6fa9c"
+CLN_SOURCE_TAG = "v26.06.10-blake2b.3"
+CLN_SOURCE_COMMIT = "39d59707b1f202e8a523f19e66bad17c429b6d26"
+LND_SOURCE_TAG = "v0.21.8-beta-blake2b.24.6"
+LND_SOURCE_COMMIT = "d45c5fc1f5ccd0bc0dea4867154b54d1d874ad2f"
 PEERS = (("CLN", "cln"), ("LND", "lnd"))
 CHANNEL_SAT = 1_000_000
 ECLAIR_PUSH_MSAT = 500_000_000
@@ -170,13 +172,13 @@ def collect_metadata(args: argparse.Namespace, eclair_info: dict[str, Any]) -> d
                 "image": container_image("knots"),
             },
             "cln": {
-                "source_commit": CLN_SOURCE_COMMIT,
+                "source_revision": {"tag": CLN_SOURCE_TAG, "commit": CLN_SOURCE_COMMIT},
                 "version": cln_info.get("version"),
                 "node_id": cln_info.get("id"),
                 "image": container_image("cln"),
             },
             "lnd": {
-                "source_commit": LND_SOURCE_COMMIT,
+                "source_revision": {"tag": LND_SOURCE_TAG, "commit": LND_SOURCE_COMMIT},
                 "version": lnd_info.get("version"),
                 "node_id": lnd_info.get("identity_pubkey"),
                 "image": container_image("lnd"),
