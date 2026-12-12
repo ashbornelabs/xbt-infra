@@ -176,10 +176,10 @@ def lnd_peer_features(node_id: str) -> set[int] | None:
     return None
 
 
-def peer_identity(name: str) -> str:
+def peer_identity(name: str, timeout: float | None = None) -> str:
     if name == "CLN":
-        return str(cln("getinfo")["id"])
-    return str(lnd("getinfo")["identity_pubkey"])
+        return str(cln("getinfo", timeout=timeout)["id"])
+    return str(lnd("getinfo", timeout=timeout)["identity_pubkey"])
 
 
 def collect_metadata(args: argparse.Namespace, eclair_info: dict[str, Any]) -> dict[str, Any]:
@@ -270,9 +270,9 @@ def cln_channels(eclair_id: str, timeout: float | None = None) -> list[dict[str,
     return cln("listpeerchannels", eclair_id, timeout=timeout).get("channels", [])
 
 
-def eclair_channels(eclair_id: str, timeout: float | None = None) -> list[dict[str, Any]]:
+def eclair_channels(remote_peer_id: str, timeout: float | None = None) -> list[dict[str, Any]]:
     channels = eclair("channels", timeout=timeout)
-    return [channel for channel in channels if peer_id(channel) == eclair_id]
+    return [channel for channel in channels if peer_id(channel) == remote_peer_id]
 
 
 def lnd_channels(eclair_id: str, timeout: float | None = None) -> list[dict[str, Any]]:
@@ -340,9 +340,12 @@ def should_mine_confirmation_block(snapshot: dict[str, Any]) -> bool:
 
 
 def channel_snapshot(peer_name: str, eclair_id: str, deadline: float) -> dict[str, Any]:
+    if peer_name not in {"CLN", "LND"}:
+        raise ValueError(f"unsupported channel peer: {peer_name}")
     knots_height = int(command_before_deadline(deadline, "Knots height", knots, "getblockchaininfo")["blocks"])
     eclair_info = command_before_deadline(deadline, "Eclair getinfo", eclair, "getinfo")
-    eclair_peer_channels = command_before_deadline(deadline, "Eclair channels", eclair_channels, eclair_id)
+    remote_peer_id = command_before_deadline(deadline, f"{peer_name} node identity", peer_identity, peer_name)
+    eclair_peer_channels = command_before_deadline(deadline, "Eclair channels", eclair_channels, remote_peer_id)
     eclair_states = [channel.get("state") for channel in eclair_peer_channels]
     pending_channels: list[dict[str, Any]] = []
 
