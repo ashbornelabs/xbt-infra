@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from checks import eclair_interop
 
@@ -61,6 +61,40 @@ class WaitForEclairApiTests(unittest.TestCase):
 
 
 class ChannelConfirmationWaitTests(unittest.TestCase):
+    def test_eclair_channel_lookup_uses_current_remote_peer_node_id(self) -> None:
+        eclair_id = "03" + "a" * 64
+        peers = (("CLN", "02" + "b" * 64), ("LND", "03" + "c" * 64))
+        for peer_name, remote_peer_id in peers:
+            with self.subTest(peer=peer_name):
+                channel = {"nodeId": remote_peer_id, "state": "NORMAL"}
+                with (
+                    patch.object(eclair_interop, "knots", return_value={"blocks": 201}),
+                    patch.object(eclair_interop, "eclair", side_effect=[{"blockHeight": 201}, [channel]]),
+                    patch.object(eclair_interop, "peer_identity", return_value=remote_peer_id),
+                    patch.object(
+                        eclair_interop, "cln_channels", return_value=[{"state": "CHANNELD_NORMAL"}]
+                    ) as cln_channels,
+                    patch.object(eclair_interop, "lnd_channels", return_value=[{"active": True}]) as lnd_channels,
+                    patch.object(eclair_interop, "lnd_pending_open_channels", return_value=[]) as lnd_pending_channels,
+                    patch.object(eclair_interop, "cln", return_value={"blockheight": 201}),
+                    patch.object(eclair_interop, "lnd", return_value={"block_height": 201}),
+                ):
+                    snapshot = eclair_interop.channel_snapshot(
+                        peer_name, eclair_id, eclair_interop.time.monotonic() + 30
+                    )
+
+                self.assertEqual(snapshot["eclair_state"], ["NORMAL"])
+                self.assertTrue(snapshot["eclair_open"])
+                self.assertTrue(snapshot["peer_open"])
+                if peer_name == "CLN":
+                    cln_channels.assert_called_once_with(eclair_id, timeout=ANY)
+                    lnd_channels.assert_not_called()
+                    lnd_pending_channels.assert_not_called()
+                else:
+                    lnd_channels.assert_called_once_with(eclair_id, timeout=ANY)
+                    lnd_pending_channels.assert_called_once_with(eclair_id, timeout=ANY)
+                    cln_channels.assert_not_called()
+
     def test_cln_countdown_is_read_from_latest_status(self) -> None:
         channel = {
             "status": [
